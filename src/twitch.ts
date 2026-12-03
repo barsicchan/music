@@ -114,6 +114,7 @@ export class TwitchController {
   private requests: RequestManager;
   commands: CommandEngine;
   private chat: TwitchChat | null = null;
+  private checkingLogin = false;
   private awaiting = false;
   private awaitingWhich: ReplyWith = 'main';
   private authState: string | null = null;
@@ -174,10 +175,22 @@ export class TwitchController {
 
   getStatus(): TwitchStatus {
     const active = this.activeAccount();
+    const expired = !!(active.acc.expiresAt && active.acc.expiresAt <= Date.now());
+    if (expired && this.chat) {
+      this.disconnect();
+      this.error = 'Срок входа в Twitch истёк — войдите заново';
+      logger.error(this.error + ' (' + active.acc.login + ')');
+    }
     return {
       configured: !!(this.config.clientId && this.channelName()),
+      chatAccount: active.which,
+      usedAccounts: [...new Set<ReplyWith>([
+        active.which,
+        ...(this.requests.config.onlyWhenLive || Object.values(this.commands.getConfig().commands).some((c) => c.enabled && c.minLevel === LEVEL.follower) ? ['main' as const] : []),
+      ])],
       enabled: this.config.enabled,
       connected: !!this.chat && this.chat.connected,
+      connecting: this.checkingLogin || !!this.chat && !this.chat.connected && !this.error,
       channel: this.channelName(),
       clientId: this.config.clientId,
       command: this.commands.getConfig().commands.sr!.trigger,
@@ -288,7 +301,7 @@ export class TwitchController {
     if (which === 'main' && !this.config.channel) this.config.channel = acc.login;
     this.config.enabled = true;
     this.save();
-    logger.info('вход выполнен (' + which + '): ' + (acc.login || '?'));
+    logger.info('получены данные входа Twitch: ' + (which === 'main' ? 'основной аккаунт' : 'бот') + ' (' + (acc.login || 'логин ещё не подтверждён') + ')');
     void this.connect();
   }
 
@@ -307,6 +320,8 @@ export class TwitchController {
     // подключаемся автоматически, если есть вход и канал (галочки «подключаться» больше нет)
     if (!acc.accessToken || !channel) { this.disconnect(); return; }
     this.disconnect();
+    this.checkingLogin = true;
+    this.error = null;
     let token = acc.accessToken;
     try {
       const info = await validate(token);
@@ -315,16 +330,20 @@ export class TwitchController {
       acc.expiresAt = info.expires_in ? Date.now() + info.expires_in * 1000 : 0;
       this.save();
     } catch {
-      if (!(await this._tryRefresh(acc))) { this.error = 'токен недействителен, войдите заново'; return; }
+      if (!(await this._tryRefresh(acc))) { this.error = 'Не удалось подтвердить вход Twitch — проверьте соединение и срок токена'; logger.error(this.error); this.checkingLogin = false; return; }
       token = acc.accessToken;
     }
+    this.checkingLogin = false;
     const chat = new TwitchChat({ token, login: acc.login || channel, channel });
-    chat.on('connected', () => { this.error = null; logger.info('чат подключён: #' + channel + ' как ' + (acc.login || '?')); });
+    chat.on('connected', () => { if (this.chat !== chat) return; this.error = null; logger.info('чат подключён: #' + channel + ' как ' + (acc.login || '?')); });
     chat.on('authfail', async () => {
-      logger.warn('authfail в чате, пробую обновить токен');
+      if (this.chat !== chat) return;
+      acc.expiresAt = Date.now();
+      logger.warn('Twitch отклонил авторизацию в чате, пробую обновить токен');
       if (await this._tryRefresh(acc)) void this.connect();
       else { this.error = 'ошибка авторизации в чате, войдите заново'; logger.error('обновить токен не удалось, нужен повторный вход'); }
     });
+    chat.on('close', () => { if (this.chat === chat) { this.error = 'Соединение с чатом Twitch потеряно — переподключаемся'; logger.warn('соединение с чатом потеряно: #' + channel); } });
     chat.on('error', (e: Error) => { this.error = e.message; logger.error('ошибка чата', e); });
     chat.on('message', (m: ChatMessage) => { void this._onMessage(m); });
     this.chat = chat;
@@ -385,13 +404,31 @@ export class TwitchController {
         if (info.user_id) acc.userId = info.user_id;
         acc.expiresAt = info.expires_in ? Date.now() + info.expires_in * 1000 : 0;
         changed = true;
-      } catch { /* токен мог протухнуть — оставим прежнее значение, покажется как истёкший */ }
+      } catch (e) {
+        if ((e as Error).message === 'validate failed: 401') {
+          acc.expiresAt = Date.now();
+          logger.error('Twitch отклонил токен аккаунта ' + acc.login + ' — нужен повторный вход');
+          if (this.activeAccount().acc === acc) { this.error = 'Twitch отклонил токен — войдите заново'; this.disconnect(); }
+          changed = true;
+        } else { logger.warn('Не удалось проверить срок токена Twitch: ' + (e as Error).message); }
+      }
     }
     if (changed) this.save();
   }
 
   async init(): Promise<void> {
     await this.connect().catch((e) => { this.error = (e as Error).message; });
-    void this.refreshExpiries();
+    await this.refreshExpiries();
+    // Загруженный вход и подключение к чату — разные события. Показываем оба аккаунта.
+    for (const [role, acc] of [['основной аккаунт', this.config.main], ['бот', this.config.bot]] as const) {
+      if (!acc.accessToken) { logger.info('Twitch: ' + role + ' — вход не выполнен'); continue; }
+      if (acc.expiresAt && acc.expiresAt <= Date.now()) {
+        logger.warn('Twitch: ' + role + ' (' + (acc.login || '?') + ') — срок входа истёк или токен отклонён');
+      } else {
+        logger.info('Twitch: загружен сохранённый вход — ' + role + ' (' + (acc.login || '?') + '). ' +
+          (acc.expiresAt ? 'Срок по сохранённым данным: ' + new Date(acc.expiresAt).toLocaleString('ru-RU') : 'Срок действия неизвестен'));
+      }
+    }
+    setInterval(() => { void this.refreshExpiries().catch((e) => logger.error('ошибка проверки токенов', e)); }, 3600000).unref();
   }
 }

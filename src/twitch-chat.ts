@@ -68,6 +68,8 @@ export class TwitchChat extends EventEmitter {
   private login: string;
   private channel: string;
   private closedByUser = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private joinTimer: ReturnType<typeof setTimeout> | null = null;
   connected = false;
 
   constructor(opts: ChatOpts) {
@@ -79,6 +81,8 @@ export class TwitchChat extends EventEmitter {
 
   connect(): void {
     this.closedByUser = false;
+    this.connected = false;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.buf = Buffer.alloc(0);
     this.ircBuf = '';
     this.handshakeDone = false;
@@ -94,12 +98,17 @@ export class TwitchChat extends EventEmitter {
       );
     });
     this.sock = sock;
+    if (this.joinTimer) clearTimeout(this.joinTimer);
+    this.joinTimer = setTimeout(() => {
+      if (!this.connected) { this.emit('error', new Error('Twitch не подтвердил подключение к каналу за 15 секунд')); sock.destroy(); }
+    }, 15000);
     sock.on('data', (d: Buffer) => this._onData(d));
     sock.on('error', (e: Error) => this.emit('error', e));
     sock.on('close', () => {
       this.connected = false;
+      if (this.joinTimer) clearTimeout(this.joinTimer);
       this.emit('close');
-      if (!this.closedByUser) setTimeout(() => this.connect(), 3000);
+      if (!this.closedByUser) this.reconnectTimer = setTimeout(() => { if (!this.closedByUser) this.connect(); }, 3000);
     });
   }
 
@@ -160,8 +169,13 @@ export class TwitchChat extends EventEmitter {
 
   private _line(line: string): void {
     if (line.startsWith('PING')) { this._sendText('PONG' + line.slice(4)); return; }
-    if (/ 001 /.test(line)) { this.connected = true; this.emit('connected'); return; }
+    // 001 подтверждает вход, но ещё не вступление в нужный канал.
+    if (line.includes(' ROOMSTATE #' + this.channel + ' ') || line.endsWith(' ROOMSTATE #' + this.channel) || line.startsWith(':' + this.login + '!') && line.includes(' JOIN #' + this.channel)) {
+      if (!this.connected) { if (this.joinTimer) clearTimeout(this.joinTimer); this.connected = true; this.emit('connected'); }
+      return;
+    }
     if (/ NOTICE \* :Login authentication failed/i.test(line) || /:tmi\.twitch\.tv NOTICE \* :Improperly/i.test(line)) {
+      this.close();
       this.emit('authfail');
       return;
     }
@@ -195,6 +209,8 @@ export class TwitchChat extends EventEmitter {
 
   close(): void {
     this.closedByUser = true;
+    if (this.joinTimer) clearTimeout(this.joinTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     try { this.sock?.end(); } catch { /* ignore */ }
     this.connected = false;
   }

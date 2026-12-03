@@ -140,6 +140,9 @@ export interface TwitchConfig {
 }
 
 export interface TwitchStatus {
+  connecting?: boolean; // проверка входа или ожидание подтверждения IRC
+  usedAccounts?: ReplyWith[]; // аккаунты, необходимые включённым функциям
+  chatAccount?: ReplyWith;   // фактически выбранный аккаунт с учётом запасного
   configured: boolean;      // заданы clientId и есть канал
   enabled: boolean;
   connected: boolean;       // IRC-чат подключён
