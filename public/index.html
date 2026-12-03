@@ -222,6 +222,35 @@
   .status-bar{height:34px;flex:none;display:flex;align-items:center;gap:16px;padding:0 20px;
     border-top:1px solid var(--line);font-size:12px;color:var(--mut);background:rgba(15,11,18,.6);}
   .status-bar .st{display:flex;align-items:center;gap:6px;} .status-bar .d{width:7px;height:7px;border-radius:50%;background:#555;}
+  .status-bar .d.error{background:#ff6b6b;}
+  .status-bar .d.warn{background:var(--warn);}
+  #health-button[hidden],#health-panel[hidden]{display:none!important;}
+  #health-button{position:fixed;bottom:16px;left:16px;z-index:500;width:44px;height:44px;padding:6px;box-sizing:border-box;--health-ring:243,45,98;border-radius:50%;background:rgba(243,45,98,.22);color:#fff;border:0;box-shadow:0 5px 16px #0003;cursor:pointer;-webkit-app-region:no-drag;}
+  #health-button.warn{--health-ring:255,139,32;background:rgba(255,139,32,.22);}
+  #health-button .health-icon{display:grid;place-items:center;width:32px;height:32px;border-radius:50%;background:linear-gradient(145deg,#f32d62,#dc1747);box-shadow:inset 0 2px 3px #fff4;}
+  #health-button.warn .health-icon{background:linear-gradient(145deg,#ff962a,#ff7713);}
+  #health-button svg{display:block;width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:3.5;stroke-linecap:round;}
+  #health-button::before{content:'';position:absolute;inset:0;border-radius:50%;box-shadow:0 0 0 0 rgba(var(--health-ring),.25);animation:health-pulse 2.8s ease-out infinite;pointer-events:none;}
+  @keyframes health-pulse{0%,100%{box-shadow:0 0 0 0 rgba(var(--health-ring),0);}35%{box-shadow:0 0 0 3px rgba(var(--health-ring),.18);}75%{box-shadow:0 0 0 6px rgba(var(--health-ring),0);}}
+  @media(prefers-reduced-motion:reduce){#health-button::before{animation:none;}}
+  #health-button.loading{background:rgba(155,147,166,.10);display:grid;place-items:center;box-shadow:none;}
+  #health-button.loading[hidden]{display:none!important;}
+  #health-button.loading::before{animation:none;box-shadow:none;}
+  .health-spinner{width:18px;height:18px;border:2px solid #9b93a633;border-top-color:#9b93a6;border-radius:50%;animation:health-spin 1s linear infinite;}
+  @keyframes health-spin{to{transform:rotate(360deg);}}
+  @media(prefers-reduced-motion:reduce){.health-spinner{animation:none;}}
+  #health-button:hover{filter:brightness(1.08);}
+  #health-button .health-count{position:absolute;right:-3px;top:-3px;min-width:18px;height:18px;padding:0 4px;border-radius:10px;background:var(--card2);border:1px solid var(--line2);color:var(--text);font:600 11px/16px var(--font-body, sans-serif);}
+  #health-panel{position:fixed;bottom:72px;left:16px;z-index:501;width:min(360px,calc(100vw - 32px));padding:16px;border-radius:18px;background:var(--card2);border:1px solid var(--line2);box-shadow:0 8px 30px #0008;}
+  #health-list{max-height:min(360px,60vh);overflow-y:auto;}
+  #health-panel li{padding:0;}
+  .health-row{display:flex;align-items:center;gap:10px;width:100%;padding:10px 4px;color:var(--text);text-decoration:none;font-size:13px;line-height:1.5;border-radius:8px;}
+  a.health-row:hover{background:var(--card);}
+  .health-mark{flex:none;color:#ff6b6b;width:18px;text-align:center;font-weight:700;}
+  .health-mark.warn{color:var(--warn);}
+  .health-text{flex:1;min-width:0;}
+  .health-arrow{flex:none;color:var(--mut);}
+  .health-row:focus-visible{outline:2px solid var(--acc);outline-offset:-2px;}
   .status-bar .d.on{background:var(--ok);} .status-bar .ver{margin-left:auto;color:var(--dim);}
 </style>
 </head>
@@ -494,12 +523,14 @@
       <span class="st"><span class="d" id="st-ym"></span>ЯМ</span>
       <span class="st"><span class="d" id="st-tw"></span>Twitch-чат</span>
       <span class="st"><span class="d" id="st-bot"></span>Бот</span>
-      <span class="st"><span class="d on" id="st-srv"></span>Сервер: <span id="st-port">8620</span></span>
+      <span class="st"><span class="d" id="st-srv"></span>Сервер: <span id="st-port">8620</span></span>
       <span class="ver" id="appVersion">brsc / music</span>
     </div>
   </div>
 </div>
 
+<button id="health-button" hidden aria-label="Проблемы приложения" aria-expanded="false" onclick="const p=$('health-panel');p.hidden=!p.hidden;this.setAttribute('aria-expanded',String(!p.hidden))">!</button>
+<div id="health-panel" hidden><ul id="health-list"></ul></div>
 <script>
 const $ = (id) => document.getElementById(id);
 const fmt = (s) => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); };
@@ -886,9 +917,79 @@ async function loginTwitch(which) {
 }
 async function logoutTwitch(which) { const r = await api('/api/twitch/logout', { which }); if (r.ok) { setStatus('twStatus', 'выход выполнен (' + (which === 'bot' ? 'бот' : 'основной') + ')', 'ok'); renderTwitch(r.twitch); } }
 
+// Закрываем список по нажатию вне панели и индикатора.
+document.addEventListener('pointerdown', (e) => {
+  const panel = $('health-panel'), button = $('health-button');
+  if (!panel.hidden && !panel.contains(e.target) && !button.contains(e.target)) {
+    panel.hidden = true; button.setAttribute('aria-expanded', 'false');
+  }
+});
+let serverFailed = false;
+function showHealth(issues, loading = false) {
+  const button = $('health-button');
+  button.hidden = !issues.length && !loading;
+  if (!issues.length) { $('health-panel').hidden = true; button.setAttribute('aria-expanded', 'false'); }
+  button.className = issues.some((x) => x.error) ? '' : 'warn';
+  const error = issues.some((x) => x.error);
+  button.innerHTML = '<span class="health-icon"><svg viewBox="0 0 28 28" aria-hidden="true">' + (error ? '<path d="M7 7l14 14M21 7L7 21"/>' : '<path d="M14 5.5v10"/><circle cx="14" cy="21" r="1.7" fill="currentColor" stroke="none"/>') + '</svg></span>' + (issues.length > 1 ? '<span class="health-count">' + issues.length + '</span>' : '');
+  button.setAttribute('aria-label', (error ? 'Ошибки' : 'Предупреждения') + ': ' + issues.length);
+  if (!issues.length && loading) {
+    button.className = 'loading';
+    button.innerHTML = '<span class="health-spinner" aria-hidden="true"></span>';
+    button.setAttribute('aria-label', 'Подключаемся к Twitch');
+    button.title = 'Подключаемся к Twitch';
+  }
+  button.title = issues.length ? issues.map((x) => x.text).join('\n') : (loading ? 'Подключаемся к Twitch' : '');
+  const titles = { twitch: 'Twitch', diag: 'Диагностика', overlay: 'Оверлей', log: 'Лог' };
+  $('health-list').replaceChildren(...[...issues].sort((a,b) => Number(!!b.error) - Number(!!a.error)).map((x) => {
+    const row = document.createElement('li'), link = document.createElement(x.tab ? 'a' : 'div');
+    link.className = 'health-row';
+    const mark = document.createElement('span'), label = document.createElement('span');
+    mark.className = 'health-mark' + (x.error ? '' : ' warn'); mark.textContent = x.error ? '×' : '!'; mark.setAttribute('aria-hidden', 'true');
+    label.className = 'health-text'; label.textContent = x.text;
+    link.append(mark, label);
+    if (x.tab) {
+      link.href = '#' + x.tab; link.title = 'Перейти во вкладку «' + (titles[x.tab] || x.tab) + '»';
+      const arrow = document.createElement('span'); arrow.className = 'health-arrow'; arrow.textContent = '›'; arrow.setAttribute('aria-hidden','true'); link.append(arrow);
+      link.onclick = (e) => { e.preventDefault(); showTab(x.tab); $('health-panel').hidden = true; button.setAttribute('aria-expanded', 'false'); };
+    }
+    row.append(link); return row;
+  }));
+}
+function setLight(id, state, title) {
+  $(id).className = 'd' + (state ? ' ' + state : '');
+  $(id).parentElement.title = title;
+}
+function updateHealth(d) {
+  const tw = d.twitch || {}, h = d.health || {}, issues = [];
+  setLight('st-srv', 'on', 'Сервер отвечает');
+  const ym = d.connected && d.state && !d.state.error;
+  setLight('st-ym', ym ? 'on' : 'error', ym ? 'Данные плеера доступны' : 'Нет данных плеера ЯМ');
+  if (!ym) issues.push({error:true,text:'Не удалось получить данные плеера ЯМ',tab:'diag',action:'Открыть диагностику'});
+  setLight('st-tw', tw.connected ? 'on' : (tw.connecting ? 'warn' : tw.mainLogin || tw.botLogin ? 'error' : ''), tw.connected ? 'Вступление в чат подтверждено Twitch' : (tw.connecting ? 'Подключаемся к чату Twitch' : tw.error || 'Чат не подключён'));
+  const chatAccount = tw.chatAccount || tw.replyWith || 'main';
+  const used = new Set(tw.usedAccounts || [chatAccount]);
+  const botUsed = used.has('bot');
+  const botExpired = tw.botExpiresAt && tw.botExpiresAt <= Date.now();
+  setLight('st-bot', tw.botLogin && botUsed ? (botExpired ? 'error' : tw.connected && tw.activeLogin === tw.botLogin ? 'on' : 'warn') : '', !tw.botLogin ? 'Бот не настроен' : !botUsed ? 'Бот не используется' : botExpired ? 'Вход бота истёк' : tw.connected && tw.activeLogin === tw.botLogin ? 'Бот подключён к чату' : 'Бот не подключён к чату');
+  for (const [login, expires, label, role] of [[tw.mainLogin,tw.mainExpiresAt,'Основной аккаунт','main'],[tw.botLogin,tw.botExpiresAt,'Бот','bot']]) {
+    if (!used.has(role) || !login || !expires) continue;
+    if (expires - Date.now() < 3 * 86400000) issues.push({error:expires <= Date.now(),text:'Twitch · ' + label + ' (' + login + '): ' + (expires <= Date.now() ? 'срок входа истёк. Войдите заново.' : 'срок входа скоро истечёт. Обновите вход.'),tab:'twitch',action:'Открыть Twitch'});
+  }
+  const activeExpired = chatAccount === 'bot' ? botExpired : tw.mainExpiresAt && tw.mainExpiresAt <= Date.now();
+  if (!tw.connected && !tw.connecting && (tw.mainLogin || tw.botLogin) && !activeExpired) issues.push({error:true,text:tw.error || 'Нет подключения к чату Twitch',tab:'twitch',action:'Открыть Twitch'});
+  if (h.ymVersion && h.checkedVersion !== h.ymVersion) issues.push({text:h.checkedVersion ? 'Яндекс Музыка обновилась: ' + h.checkedVersion + ' → ' + h.ymVersion + '. Повторите диагностику.' : 'Эта версия ЯМ ещё не проверена.',tab:'diag',action:'Открыть диагностику'});
+  if (h.portChanged) issues.push({text:'Порт изменён. Перезапустите приложение, чтобы применить настройку.',tab:'overlay',action:'Открыть настройки оверлея'});
+  showHealth(issues, !!tw.connecting);
+}
 async function refresh() {
   try {
-    const d = await api('/api/state');
+    const response = await fetch('/api/state', { signal: AbortSignal.timeout(8000) });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const d = await response.json();
+    if (!d.ok) throw new Error(d.error || 'Сервер вернул ошибку');
+    if (serverFailed) { serverFailed = false; }
+    updateHealth(d);
     if (d.appVersion) $('appVersion').textContent = 'brsc / music · v' + d.appVersion;
     const on = d.connected && d.state && !d.state.error;
     const s = d.state || {}; window._lastState = s;
@@ -908,15 +1009,17 @@ async function refresh() {
     likeBtn.title = (liked === true) ? 'Убрать из любимого' : 'В любимое';
     $('copyLinkBtn').disabled = !s.currentId; $('copyLinkBtn').style.opacity = s.currentId ? '' : '.45';
     const tw = d.twitch || {};
-    $('st-ym').className = 'd' + (on ? ' on' : '');
-    $('st-tw').className = 'd' + (tw.connected ? ' on' : '');
-    $('st-bot').className = 'd' + (tw.botLogin ? ' on' : '');
+
     renderPending(d.pending); renderOrders(d.requests); renderQueue(d.queue);
     if ($('pane-log').classList.contains('active')) refreshLog();
     renderTwitch(d.twitch);
     // конфиг обновляем всегда, кроме случая, когда открыта вкладка Настройки (чтобы не затирать правки)
     if (d.config && !srBusy) { window._lastConfig = d.config; renderSR(d.config); if (!$('pane-settings').classList.contains('active')) { fillConfig(d.config); cfgLoaded = true; } }
-  } catch (e) {}
+  } catch (e) {
+    serverFailed = true;
+    for (const id of ['st-srv','st-ym','st-tw','st-bot']) setLight(id, id === 'st-srv' ? 'error' : 'warn', 'Нет свежих данных от сервера');
+    showHealth([{error:true,text:'Нет свежих данных от сервера приложения. Проверьте, что приложение запущено.',tab:'log',action:'Открыть лог'}]);
+  }
 }
 
 // --- инициализация ---

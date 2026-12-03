@@ -9,7 +9,7 @@ import type { Player } from './player.ts';
 import type { RequestManager } from './requests.ts';
 import type { TwitchController } from './twitch.ts';
 import { log, recentLogs } from './log.ts';
-import { runDiagnostics, deepTest, getDiagnosticsStatus } from './diagnostics.ts';
+import { runDiagnostics, deepTest, getDiagnosticsStatus, getStoredVersion } from './diagnostics.ts';
 import { loadAppConfig, saveAppConfig, normalizeApp } from './appconfig.ts';
 import { PUBLIC_DIR } from './paths.ts';
 import type { AppConfig } from './types.ts';
@@ -112,6 +112,7 @@ export function startServer(
           ok: true,
           connected: await player.isAlive(),
           appVersion: packageInfo.version,
+          health: { ymVersion: await player.getVersion().catch(() => null), checkedVersion: getStoredVersion(), portChanged: appCfg.port !== port },
           state: state.status === 'fulfilled' ? state.value : { error: String(state.reason) },
           queue: queueSnap,
           requests: requests.list().slice(0, 20),
